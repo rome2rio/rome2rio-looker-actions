@@ -22,6 +22,7 @@ import "./kloudio/kloudio";
 import "./marketo/marketo";
 import "./mparticle/mparticle";
 import "./queueaction/queue_action_for_testing";
+import "./rome2rio/gcs/google_cloud_storage";
 import "./sagemaker/sagemaker";
 import "./salesforce/campaigns/salesforce_campaigns";
 import "./segment/segment";

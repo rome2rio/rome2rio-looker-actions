@@ -8,9 +8,20 @@ steps:
 - name: 'gcr.io/cloud-builders/gcloud'
   # Deploy the container to CloudRun
   # Existing parameters in CloudRun will not be overriden with a deploy unless specified here
-  args: [ 'run', 'deploy', 'actionhub', '--image', 'gcr.io/$PROJECT_ID/actionhub', '--region', '${_REGION}', '--platform', 'managed' ]
+  args: [
+    'run', 'deploy', 'rome2rio-looker-action-hub',
+    '--image', 'gcr.io/$PROJECT_ID/actionhub',
+    '--region', '${_REGION}',
+    '--platform', 'managed',
+    '--memory', '2Gi',
+    '--cpu-boost',
+    '--allow-unauthenticated',
+    '--startup-probe', 'initialDelaySeconds=10,periodSeconds=10,timeoutSeconds=5,failureThreshold=24,httpGet.port=8080,httpGet.path=/status',
+    '--set-env-vars', 'ACTION_HUB_LABEL=Rome2rio Action Hub,ACTION_HUB_BASE_URL=https://rome2rio-looker-action-hub-wb7w2j3xua-ew.a.run.app',
+    '--set-secrets', 'ACTION_HUB_SECRET=ACTION_HUB_SECRET:latest,CIPHER_MASTER=CIPHER_MASTER:latest'
+  ]
 options:
   logging: CLOUD_LOGGING_ONLY
 substitutions:
-    _REGION: us-central1
+    _REGION: europe-west1
 images: ['gcr.io/$PROJECT_ID/actionhub']

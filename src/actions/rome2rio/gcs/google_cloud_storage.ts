@@ -6,12 +6,12 @@ import { Error, errorWith } from "../../../hub/action_response"
 const { Storage } = require("@google-cloud/storage")
 
 const FILE_EXTENSION = new RegExp(/(.*)\.(.*)$/)
-const LOG_PREFIX = "[Google Cloud Storage]"
+const LOG_PREFIX = "[Rome2Rio Google Cloud Storage]"
 
 export class GoogleCloudStorageAction extends Hub.Action {
 
-  name = "google_cloud_storage"
-  label = "Google Cloud Storage"
+  name = "r2r_google_cloud_storage"
+  label = "Rome2Rio Google Cloud Storage"
   iconName = "google/gcs/r2r.svg"
   description = "Write data files to a Google Cloud Storage bucket."
   supportedActionTypes = [Hub.ActionType.Dashboard, Hub.ActionType.Query]
