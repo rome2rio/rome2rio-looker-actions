@@ -1,4 +1,5 @@
 import * as winston from "winston"
+import { Transform } from "stream"
 import { HTTP_ERROR } from "../../../error_types/http_errors"
 import { getHttpErrorType } from "../../../error_types/utils"
 import * as Hub from "../../../hub"
@@ -82,34 +83,202 @@ export class GoogleCloudStorageAction extends Hub.Action {
       return response
     }
 
-    const gcs = this.gcsClientFromRequest(request)
-    const file = gcs.bucket(request.formParams.bucket)
-      .file(filename)
-    const writeStream = file.createWriteStream({
-      metadata: {
-        contentType: request.attachment?.mime ?? "application/octet-stream",
-      },
+    // Validate GCS credentials
+    if (!request.params.client_email || !request.params.private_key || !request.params.project_id) {
+      const error: Error = errorWith(
+        HTTP_ERROR.bad_request,
+        `${LOG_PREFIX} Missing required GCS credentials (client_email, private_key, or project_id).`,
+      )
+      response.success = false
+      response.error = error
+      response.message = error.message
+      response.webhookId = request.webhookId
+
+      winston.error(`${error.message}`, {
+        error,
+        webhookId: request.webhookId,
+        hasClientEmail: !!request.params.client_email,
+        hasPrivateKey: !!request.params.private_key,
+        hasProjectId: !!request.params.project_id,
+      })
+      return response
+    }
+
+    let gcs
+    let file
+    let writeStream
+
+    try {
+      gcs = this.gcsClientFromRequest(request)
+    } catch (e: any) {
+      const error: Error = errorWith(
+        HTTP_ERROR.bad_request,
+        `${LOG_PREFIX} Failed to create GCS client: ${e.message}`,
+      )
+      response.success = false
+      response.error = error
+      response.message = error.message
+      response.webhookId = request.webhookId
+
+      winston.error(`${error.message}`, {error, webhookId: request.webhookId})
+      return response
+    }
+
+    try {
+      file = gcs.bucket(request.formParams.bucket).file(filename)
+      writeStream = file.createWriteStream({
+        metadata: {
+          contentType: request.attachment?.mime ?? "application/octet-stream",
+        },
+      })
+    } catch (e: any) {
+      const error: Error = errorWith(
+        HTTP_ERROR.bad_request,
+        `${LOG_PREFIX} Failed to create write stream: ${e.message}`,
+      )
+      response.success = false
+      response.error = error
+      response.message = error.message
+      response.webhookId = request.webhookId
+
+      winston.error(`${error.message}`, {
+        error,
+        webhookId: request.webhookId,
+        bucket: request.formParams.bucket,
+        filename,
+      })
+      return response
+    }
+
+    // Check if request has streaming data or attachment
+    const hasDownloadUrl = !!request.scheduledPlan?.downloadUrl
+    const hasAttachment = !!(request.attachment && request.attachment.dataBuffer)
+
+    winston.info(`${LOG_PREFIX} Starting upload`, {
+      webhookId: request.webhookId,
+      bucket: request.formParams.bucket,
+      filename,
+      hasDownloadUrl,
+      hasAttachment,
+      contentType: request.attachment?.mime ?? "application/octet-stream",
     })
 
     try {
       await request.stream(async (readable) => {
+        if (!readable) {
+          throw new Error("Readable stream is null or undefined")
+        }
+
         return new Promise<any>((resolve, reject) => {
-          readable.pipe(writeStream)
+          let hasError = false
+          let bytesReceived = 0
+
+          // Create a pass-through stream to validate and monitor data chunks
+          const validationStream = new Transform({
+            transform(chunk: any, encoding: string, callback: Function) {
+              try {
+                // Ensure chunk is a Buffer
+                if (!chunk) {
+                  winston.error(`${LOG_PREFIX} Received null/undefined chunk`, {
+                    webhookId: request.webhookId,
+                  })
+                  callback(new Error("Received null or undefined chunk"))
+                  return
+                }
+
+                // Convert to Buffer if needed
+                let buffer: Buffer
+                if (Buffer.isBuffer(chunk)) {
+                  buffer = chunk
+                } else if (typeof chunk === "string") {
+                  buffer = Buffer.from(chunk, encoding as BufferEncoding)
+                } else if (chunk.length !== undefined) {
+                  buffer = Buffer.from(chunk)
+                } else {
+                  winston.error(`${LOG_PREFIX} Received invalid chunk type`, {
+                    webhookId: request.webhookId,
+                    chunkType: typeof chunk,
+                  })
+                  callback(new Error(`Invalid chunk type: ${typeof chunk}`))
+                  return
+                }
+
+                bytesReceived += buffer.length
+                callback(null, buffer)
+              } catch (err: any) {
+                winston.error(`${LOG_PREFIX} Error processing chunk: ${err.message}`, {
+                  error: err,
+                  webhookId: request.webhookId,
+                })
+                callback(err)
+              }
+            },
+          })
+
+          readable
             .on("error", (error: any) => {
-              winston.error(`${LOG_PREFIX} Stream error: ${error.message}`, {error, webhookId: request.webhookId})
-              writeStream.end() // Ensure stream is closed after an error
+              hasError = true
+              winston.error(`${LOG_PREFIX} Readable stream error: ${error.message}`, {
+                error,
+                webhookId: request.webhookId,
+                bytesReceived,
+              })
+              validationStream.destroy()
+              if (writeStream && !writeStream.destroyed) {
+                writeStream.destroy()
+              }
               reject(error)
             })
-            .on("finish", resolve)
+            .pipe(validationStream)
+            .on("error", (error: any) => {
+              if (!hasError) {
+                hasError = true
+                winston.error(`${LOG_PREFIX} Validation stream error: ${error.message}`, {
+                  error,
+                  webhookId: request.webhookId,
+                  bytesReceived,
+                })
+                if (writeStream && !writeStream.destroyed) {
+                  writeStream.destroy()
+                }
+                reject(error)
+              }
+            })
+            .pipe(writeStream)
+            .on("error", (error: any) => {
+              if (!hasError) {
+                hasError = true
+                winston.error(`${LOG_PREFIX} Write stream error: ${error.message}`, {
+                  error,
+                  errorStack: error.stack,
+                  webhookId: request.webhookId,
+                  bytesReceived,
+                })
+                if (writeStream && !writeStream.destroyed) {
+                  writeStream.destroy()
+                }
+                reject(error)
+              }
+            })
+            .on("finish", () => {
+              winston.info(`${LOG_PREFIX} Upload completed successfully`, {
+                webhookId: request.webhookId,
+                bucket: request.formParams.bucket,
+                filename,
+                bytesUploaded: bytesReceived,
+              })
+              resolve(undefined)
+            })
         })
       })
       return new Hub.ActionResponse({ success: true })
     } catch (e: any) {
       const errorType = getHttpErrorType(e, this.name)
+      const errorMessage = e?.message || String(e) || "Unknown error"
 
       const error: Error = errorWith(
         errorType,
-        `${LOG_PREFIX} ${e.message}`,
+        `${LOG_PREFIX} ${errorMessage}`,
       )
 
       response.success = false
@@ -120,7 +289,10 @@ export class GoogleCloudStorageAction extends Hub.Action {
       winston.error(
         `${LOG_PREFIX} Error uploading file. Error: ${error.message}`, {
           error,
+          errorStack: e?.stack,
           webhookId: request.webhookId,
+          bucket: request.formParams.bucket,
+          filename,
         })
       return response
     }
